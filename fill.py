@@ -6,6 +6,7 @@ phải nạp sheet ĐỔI (hàng trăm MB vì định dạng tới dòng 1.048.5
 import io
 import posixpath
 import re
+import unicodedata
 import zipfile
 
 import openpyxl
@@ -25,18 +26,56 @@ def norm(v):
     return re.sub(r"\.0$", "", str(v or "").strip()).upper()
 
 
+def plain(text):
+    """Bỏ dấu, ký hiệu: để so tên đường."""
+    text = str(text or "").upper().replace("Đ", "D")
+    text = "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+    return f" {' '.join(re.findall(r'[A-Z0-9]+', text))} "
+
+
 def load_stores(data):
-    """MCL: (hệ thống, mã CH theo hệ thống) -> (mã ERP, tên)."""
+    """MCL: tra theo mã cửa hàng; chuỗi không có mã thì tra theo số nhà + tên đường."""
     wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    stores = {}
+    codes, rows = {}, []
     for r in wb["MCL"].iter_rows(min_row=4, max_col=10, values_only=True):
         r = list(r) + [None] * (10 - len(r))
-        erp, name, chain, code = r[2], r[3], r[8], r[9]
-        if erp and chain and norm(code) not in ("", "0"):
-            chain = norm(chain).replace("+", "").replace(" ", "")
-            stores.setdefault((chain, norm(code)), (str(erp).strip(), name))
+        erp, name, number, street, chain, code = r[2], r[3], r[4], r[5], r[8], r[9]
+        if not (erp and chain):
+            continue
+        chain = norm(chain).replace("+", "").replace(" ", "")
+        entry = (str(erp).strip(), name)
+        if norm(code) not in ("", "0", "NONE"):
+            codes.setdefault((chain, norm(code)), entry)
+        rows.append((chain, entry, number, street, name))
     wb.close()
-    return stores
+    return codes, rows
+
+
+def find_store(stores, o):
+    codes, rows = stores
+    hit = codes.get((o.chain, norm(o.store)))
+    if hit:
+        return hit
+    if o.chain == "AEON" and o.store == "8001":          # kho tổng
+        only = [r[1] for r in rows if r[0] == "AEON"]
+        return only[0] if len(only) == 1 else None
+    if o.chain not in ("SATRAFOOD", "COOPSMILE", "COOPCHEERS", "COOPFOOD", "3SACH", "SIBA"):
+        return None
+    where, found = plain(o.address), set()
+    for chain, entry, number, street, name in rows:
+        if chain != o.chain:
+            continue
+        # tên trong MCL sau chữ chỉ hệ thống, vd "177 - SATRAFOODS HẢI THƯỢNG LÃN ÔNG"
+        tail = re.split(r" (?:SATRAFOODS?|CHEERS|COOPSMILE|OPSMILE|3SACH) ", plain(name))[-1]
+        head = re.match(r" (\d+(?: \d+)?) ", plain(name))
+        numbers = [plain(number), head[0] if head else ""]
+        streets = [plain(street), tail]
+        if any(s.strip() and len(s) > 7 and s in where for s in streets) and \
+                any(n.strip() and n in where for n in numbers):
+            found.add(entry)
+        elif len(tail) > 9 and tail in where:            # vd "416 DUONG QUANG HAM", "TRESOR"
+            found.add(entry)
+    return found.pop() if len(found) == 1 else None
 
 
 def product_columns(data):
@@ -184,10 +223,6 @@ class Sheet:
         for r in self.rows.values():
             r.attrib.pop("hidden", None)
         return etree.tostring(self.root, xml_declaration=True, encoding="UTF-8", standalone=True)
-
-
-def find_store(stores, o):
-    return stores.get((o.chain, norm(o.store)))
 
 
 def fill(template: bytes, orders, stores):
